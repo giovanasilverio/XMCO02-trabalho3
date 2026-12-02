@@ -1,7 +1,6 @@
 import random
 import json
 import math
-import heapq
 
 
 # ============================================================
@@ -52,7 +51,6 @@ def gerar_conjuntos():
 
     n_t = round(N * PROP_T)
     n_r = round(N * PROP_R)
-    n_w = N - n_t - n_r
 
     if n_t < 3:
         raise ValueError("Utilize pelo menos 3 vértices obrigatórios.")
@@ -343,18 +341,18 @@ def gerar_instancia():
         "PRIZE": PRIZE,
         "R_w": R_w,
         "config": {
-            "N": 30,
-            "PROP_T": 0.20,
-            "PROP_R": 0.50,
-            "PROP_W": 0.30,
-            "ESPARSIDADE": 0.70,
-            "CUSTO_MIN": 1,
-            "CUSTO_MAX": 30,
-            "PREMIO_MIN": 10,
-            "PREMIO_MAX": 100,
-            "ALPHA": 0.40,
-            "K_COBERTURA": 2,
-            "SEED": 1
+            "N": N,
+            "PROP_T": PROP_T,
+            "PROP_R": PROP_R,
+            "PROP_W": PROP_W,
+            "ESPARSIDADE": ESPARSIDADE,
+            "CUSTO_MIN": CUSTO_MIN,
+            "CUSTO_MAX": CUSTO_MAX,
+            "PREMIO_MIN": PREMIO_MIN,
+            "PREMIO_MAX": PREMIO_MAX,
+            "ALPHA": ALPHA,
+            "K_COBERTURA": K_COBERTURA,
+            "SEED": SEED
         }
     }
 
@@ -404,3 +402,30 @@ def gerar_instancia():
 
 if __name__ == "__main__":
     gerar_instancia()
+
+    # N = 200
+    # PROP_T = 0.20
+    # PROP_R = 0.50
+    # PROP_W = 0.30
+    # ESPARSIDADE = 0.70
+    # CUSTO_MIN = 1
+    # CUSTO_MAX = 30
+    # PREMIO_MIN = 10
+    # PREMIO_MAX = 100
+    # ALPHA = 0.40
+    # K_COBERTURA = 2
+    # SEED = 1
+
+    # cont = 1
+    # for t in [0.20, 0.30, 0.50]:
+    #     for r in [0.20, 0.30, 0.50]:
+    #         for w in [0.20, 0.30, 0.50]:
+    #             if t == r or t == w or r == w:
+    #                 continue
+    #             PROP_T = t
+    #             PROP_R = r
+    #             PROP_W = w
+    #             ARQUIVO_SAIDA = f"instancias/Experimento4/instancia{cont}.json"
+    #             cont += 1
+    #             gerar_instancia()
+    
