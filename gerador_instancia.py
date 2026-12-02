@@ -1,431 +1,206 @@
-import random
+"""Gera instâncias reproduzíveis do PRRCP com pelo menos um ciclo viável."""
+
 import json
-import math
+from collections.abc import Iterable, Mapping
+from itertools import pairwise
+from math import ceil, isfinite
+from pathlib import Path
+from random import Random
+from typing import Any
 
 
-# ============================================================
-# 1. CONFIGURAÇÕES GLOBAIS DA INSTÂNCIA
-# ============================================================
-
-# Tamanho total
-N = 30
-
-# Proporção dos tipos de vértices
-PROP_T = 0.20
-PROP_R = 0.50
-PROP_W = 0.30
-
-# Esparsidade do grafo:
-ESPARSIDADE = 0.70
-
-# Custos das arestas
-CUSTO_MIN = 1
-CUSTO_MAX = 30
-
-# Prêmios dos vértices opcionais
-PREMIO_MIN = 10
-PREMIO_MAX = 100
-
-# Fração do prêmio total que precisa ser coletada
-# PRIZE = ceil(ALPHA * soma dos prêmios de R)
-ALPHA = 0.40
-
-# Quantidade mínima de vértices opcionais que devem conseguir cobrir cada vértice de W
-# Calcula D para garantir pelo menos K_COBERTURA possíveis cobridores para cada W.
-K_COBERTURA = 2
-
-# Semente aleatória
-SEED = 1
-
-# Arquivo de saída
-ARQUIVO_SAIDA = "instancia_teste.json"
+def _adicionar_aresta(
+    G: list[list[int]], i: int, j: int, rng: Random, custo_min: int, custo_max: int,
+) -> None:
+    """Cria uma aresta simétrica só quando ela ainda não existe."""
+    if i != j and G[i][j] == 0:
+        G[i][j] = G[j][i] = rng.randint(custo_min, custo_max)
 
 
-# ============================================================
-# 2. GERAÇÃO DOS CONJUNTOS T, R E W
-# ============================================================
-
-def gerar_conjuntos():
-    if abs(PROP_T + PROP_R + PROP_W - 1.0) > 1e-9:
-        raise ValueError("As proporções de T, R e W devem somar 1.")
-
-    n_t = round(N * PROP_T)
-    n_r = round(N * PROP_R)
-
-    if n_t < 3:
-        raise ValueError("Utilize pelo menos 3 vértices obrigatórios.")
-
-    if n_r < K_COBERTURA:
-        raise ValueError("R precisa ter pelo menos K_COBERTURA vértices.")
-
-    T = list(range(0, n_t))
-    R = list(range(n_t, n_t + n_r))
-    W = list(range(n_t + n_r, N))
-
-    return T, R, W
-
-
-# ============================================================
-# 3. GERAÇÃO DOS PRÊMIOS E DO PRIZE
-# ============================================================
-
-def gerar_premios(R):
-    premios = [0] * N
-
-    for i in R:
-        premios[i] = random.randint(PREMIO_MIN, PREMIO_MAX)
-
-    soma_premios = sum(premios[i] for i in R)
-
-    PRIZE = math.ceil(ALPHA * soma_premios)
-
-    if not 0 < PRIZE <= soma_premios:
-        raise ValueError("PRIZE precisa ser positivo e não superar a soma dos prêmios.")
-
-    return premios, PRIZE
-
-
-# ============================================================
-# 4. FUNÇÕES AUXILIARES PARA O GRAFO
-# ============================================================
-
-def adicionar_aresta(G, i, j, custo=None):
-    if i == j or G[i][j] != 0:
-        return
-
-    if custo is None:
-        custo = random.randint(CUSTO_MIN, CUSTO_MAX)
-
-    G[i][j] = custo
-    G[j][i] = custo
-
-
-def gerar_ciclo_viavel(G, T, R, premios, PRIZE):
-    """
-    Cria um ciclo que passa por todos os vértices de T
-    e por vértices suficientes de R para alcançar PRIZE.
-
-    Isso garante uma solução viável inicial, desde que
-    a regra de cobertura também seja satisfeita.
-    """
-
-    opcionais = sorted(
-        R,
-        key=lambda i: premios[i],
-        reverse=True
-    )
-
-    escolhidos = []
-    premio_acumulado = 0
-
-    for i in opcionais:
-        if premio_acumulado >= PRIZE:
-            break
-
-        escolhidos.append(i)
-        premio_acumulado += premios[i]
-
-    if premio_acumulado < PRIZE:
-        raise ValueError("Não foi possível atingir PRIZE.")
-
-    ciclo = T + escolhidos
-    random.shuffle(ciclo)
-
-    for i in range(len(ciclo)):
-        u = ciclo[i]
-        v = ciclo[(i + 1) % len(ciclo)]
-        adicionar_aresta(G, u, v)
-
-    return escolhidos
-
-
-# ============================================================
-# 5. CONECTIVIDADE DO GRAFO
-# ============================================================
-
-def garantir_conectividade(G):
-    """
-    Cria uma cadeia passando por todos os vértices.
-    Isso garante que o grafo completo seja conectado.
-    """
-
-    vertices = list(range(N))
-    random.shuffle(vertices)
-
-    for i in range(len(vertices) - 1):
-        u = vertices[i]
-        v = vertices[i + 1]
-        adicionar_aresta(G, u, v)
-
-
-# ============================================================
-# 6. ADICIONAR ARESTAS ALEATÓRIAS
-# ============================================================
-
-def adicionar_arestas_aleatorias(G):
-    """
-    ESPARSIDADE controla a probabilidade de adicionar
-    cada aresta possível.
-
-    As arestas já existentes não são modificadas.
-    """
-
-    probabilidade = 1.0 - ESPARSIDADE
-
-    for i in range(N):
-        for j in range(i + 1, N):
-            if G[i][j] == 0:
-                if random.random() < probabilidade:
-                    adicionar_aresta(G, i, j)
-
-
-# ============================================================
-# 7. GERAR D E R_w
-# ============================================================
-
-def gerar_D_e_Rw(G, R, W):
-    """
-    Calcula D e R_w considerando somente arestas diretas
-    entre vértices de R e vértices de W.
-
-    R_w[w] = {i em R: 0 < G[i][w] <= D}
-    """
-
-    # Garante que cada W tenha pelo menos K arestas diretas com vértices opcionais.
+def _gerar_cobertura(
+    G: list[list[int]], R: list[int], W: list[int], k: int,
+    rng: Random, custo_min: int, custo_max: int,
+) -> tuple[int, dict[str, list[int]]]:
+    """Calcula um D comum que deixa pelo menos k cobridores por vértice de W."""
     for w in W:
-        vizinhos = [
-            i for i in R
-            if G[i][w] > 0
-        ]
+        faltam = k - sum(G[i][w] > 0 for i in R)
+        for _ in range(faltam):
+            i = rng.choice([v for v in R if G[v][w] == 0])
+            _adicionar_aresta(G, i, w, rng, custo_min, custo_max)
 
-        while len(vizinhos) < K_COBERTURA:
-
-            candidatos = [
-                i for i in R
-                if G[i][w] == 0
-            ]
-
-            if not candidatos:
-                raise ValueError(
-                    f"Não foi possível garantir cobertura para W={w}"
-                )
-
-            i = random.choice(candidatos)
-
-            adicionar_aresta(G, i, w)
-
-            vizinhos.append(i)
-
-    distancias_k = []
-
-    for w in W:
-
-        custos = sorted(
-            G[i][w]
-            for i in R
-            if G[i][w] > 0
-        )
-
-        distancias_k.append(
-            custos[K_COBERTURA - 1]
-        )
-
-    D = math.ceil(max(distancias_k))
-
-    # Monta R_w usando somente arestas diretas
-    R_w = {}
-
-    for w in W:
-
-        cobridores = [
-            i for i in R
-            if 0 < G[i][w] <= D
-        ]
-
-        R_w[str(w)] = cobridores
-
-        if len(cobridores) < K_COBERTURA:
-            raise ValueError(
-                f"W={w} possui apenas {len(cobridores)} "
-                f"cobridores para D={D}. "
-                "Aumente D ou altere os parâmetros."
-            )
-
-    return D, R_w
+    D = max(sorted(G[i][w] for i in R if G[i][w] > 0)[k - 1] for w in W)
+    return D, {str(w): [i for i in R if 0 < G[i][w] <= D] for w in W}
 
 
-# ============================================================
-# 8. GERAR E SALVAR
-# ============================================================
+def _completar_ciclo(
+    G: list[list[int]], ciclo: list[int], R_w: dict[str, list[int]],
+    rng: Random, custo_min: int, custo_max: int,
+) -> None:
+    """Insere no ciclo os cobridores mais próximos para os vértices descobertos."""
+    visitados = set(ciclo)
+    for chave, cobridores in R_w.items():
+        if not visitados.isdisjoint(cobridores):
+            continue
+        w = int(chave)
+        i = min(cobridores, key=lambda v: (G[v][w], v))
 
-def salvar_json(instancia, arquivo_saida):
-    linhas = []
+        # Escolhe a posição com menos arestas novas e, em empate, menor
+        # aumento estimado de custo. Uma aresta a criar custa até custo_max.
+        def chave_posicao(pos: int) -> tuple[int, int]:
+            """Prioriza a menor alteração na densidade do grafo."""
+            a, b = ciclo[pos - 1], ciclo[pos]
+            ai, ib = G[a][i], G[i][b]
+            return (int(ai == 0) + int(ib == 0),
+                    (ai or custo_max) + (ib or custo_max) - G[a][b])
 
-    linhas.append("{")
+        pos = min(range(len(ciclo)), key=chave_posicao)
+        a, b = ciclo[pos - 1], ciclo[pos]
+        _adicionar_aresta(G, a, i, rng, custo_min, custo_max)
+        _adicionar_aresta(G, i, b, rng, custo_min, custo_max)
+        ciclo.insert(pos, i)
+        visitados.add(i)
 
-    chaves = list(instancia.keys())
 
+def salvar_json(instancia: dict, arquivo_saida: str | Path) -> None:
+    """Grava o JSON com uma linha por linha da matriz de adjacência."""
+    linhas = ["{"]
+    chaves = list(instancia)
     for indice, chave in enumerate(chaves):
         valor = instancia[chave]
         prefixo = "    " + json.dumps(chave) + ": "
-
         if chave == "G":
             linhas.append(prefixo + "[")
-
             for i, linha in enumerate(valor):
                 virgula = "," if i < len(valor) - 1 else ""
                 linhas.append("        " + json.dumps(linha) + virgula)
-
             linhas.append("    ]")
-
         else:
-            texto = json.dumps(valor, ensure_ascii=False, indent=4)
-
-            # Alinha as linhas seguintes com o valor
-            partes = texto.splitlines()
-
+            partes = json.dumps(valor, ensure_ascii=False, indent=4).splitlines()
             linhas.append(prefixo + partes[0])
-
-            for parte in partes[1:]:
-                linhas.append("    " + parte)
-
+            linhas.extend("    " + parte for parte in partes[1:])
         if indice < len(chaves) - 1:
             linhas[-1] += ","
-
     linhas.append("}")
-
-    with open(arquivo_saida, "w", encoding="utf-8") as arquivo:
-        arquivo.write("\n".join(linhas))
+    Path(arquivo_saida).write_text("\n".join(linhas), encoding="utf-8")
 
 
-def gerar_instancia():
-    random.seed(SEED)
+def gerar_instancia(
+    N: int, prop_t: float, prop_r: float, prop_w: float, esparsidade: float,
+    custo_min: int = 1, custo_max: int = 30, premio_min: int = 10,
+    premio_max: int = 100, alpha: float = 0.4, k_cobertura: int = 2,
+    seed: int = 1, arquivo_saida: str | Path | None = None, verbose: bool = False,
+) -> dict:
+    """Gera a instância, repara a cobertura do ciclo e grava se solicitado."""
+    proporcoes = (prop_t, prop_r, prop_w)
+    if not all(isfinite(p) and 0 <= p <= 1 for p in proporcoes):
+        raise ValueError("As proporções devem estar entre 0 e 1.")
+    if abs(sum(proporcoes) - 1.0) > 1e-9:
+        raise ValueError("As proporções de T, R e W devem somar 1.")
+    if type(N) is not int or N < 4:
+        raise ValueError("N deve ser um inteiro com pelo menos quatro vértices.")
+    if not 0 <= esparsidade <= 1 or not 0 < alpha <= 1:
+        raise ValueError("Use esparsidade em [0, 1] e alpha em (0, 1].")
+    if not 1 <= custo_min <= custo_max or not 0 <= premio_min <= premio_max:
+        raise ValueError("Use custos positivos e prêmios não negativos, com mínimo ≤ máximo.")
 
-    # Conjuntos
-    T, R, W = gerar_conjuntos()
+    n_t, n_r = round(N * prop_t), round(N * prop_r)
+    n_w = N - n_t - n_r
+    if n_w < 1 or n_t < 1 or n_t + n_r < 3:
+        raise ValueError("É preciso ter |W| ≥ 1, |T| ≥ 1 e |T| + |R| ≥ 3.")
+    if type(k_cobertura) is not int or not 1 <= k_cobertura <= n_r:
+        raise ValueError("k_cobertura deve ser um inteiro entre 1 e |R|.")
 
-    # Prêmios
-    premios, PRIZE = gerar_premios(R)
+    T = list(range(n_t))
+    R = list(range(n_t, n_t + n_r))
+    W = list(range(n_t + n_r, N))
+    rng = Random(seed)
+    premios = [0] * N
+    for i in R:
+        premios[i] = rng.randint(premio_min, premio_max)
+    PRIZE = ceil(alpha * sum(premios))
+    if PRIZE <= 0:
+        raise ValueError("PRIZE precisa ser positivo.")
 
-    # Matriz de adjacência
-    G = [[0 for _ in range(N)] for _ in range(N)]
+    # Mantém a sequência de sorteios original. O primeiro ciclo garante
+    # prêmio e preserva a distribuição das arestas aleatórias subsequentes.
+    ciclo = T.copy()
+    acumulado = 0
+    for i in sorted(R, key=premios.__getitem__, reverse=True):
+        if acumulado >= PRIZE and len(ciclo) >= 3:
+            break
+        ciclo.append(i)
+        acumulado += premios[i]
+    rng.shuffle(ciclo)
+    G = [[0] * N for _ in range(N)]
+    for a, b in pairwise([*ciclo, ciclo[0]]):
+        _adicionar_aresta(G, a, b, rng, custo_min, custo_max)
 
-    # Cria um ciclo viável para a rota
-    escolhidos = gerar_ciclo_viavel(
-        G, T, R, premios, PRIZE
-    )
+    # Preserva a cadeia de conectividade e o sorteio de arestas do original.
+    vertices = list(range(N))
+    rng.shuffle(vertices)
+    for a, b in pairwise(vertices):
+        _adicionar_aresta(G, a, b, rng, custo_min, custo_max)
+    for i in range(N):
+        for j in range(i + 1, N):
+            if G[i][j] == 0 and rng.random() < 1.0 - esparsidade:
+                _adicionar_aresta(G, i, j, rng, custo_min, custo_max)
 
-    # Garante conectividade do grafo completo
-    garantir_conectividade(G)
+    # D e R_w são calculados antes de reparar o ciclo. A reparação só
+    # adiciona arestas em T ∪ R, logo as distâncias a W seguem iguais.
+    D, R_w = _gerar_cobertura(G, R, W, k_cobertura, rng, custo_min, custo_max)
+    _completar_ciclo(G, ciclo, R_w, rng, custo_min, custo_max)
 
-    # Adiciona arestas conforme a esparsidade
-    adicionar_arestas_aleatorias(G)
-
-    D, R_w = gerar_D_e_Rw(G, R, W)
-
-    # Verifica cobertura
-    sem_cobertura = [
-        w for w in W
-        if len(R_w[str(w)]) < K_COBERTURA
-    ]
-
-    # Monta o JSON
+    n_arestas = sum(G[i][j] > 0 for i in range(N) for j in range(i + 1, N))
+    densidade_real = n_arestas / (N * (N - 1) // 2)
     instancia = {
-        "N": N,
-        "T": T,
-        "R": R,
-        "W": W,
-        "G": G,
-        "D": D,
-        "premios": premios,
-        "PRIZE": PRIZE,
-        "R_w": R_w,
+        "N": N, "T": T, "R": R, "W": W, "G": G, "D": D,
+        "premios": premios, "PRIZE": PRIZE, "R_w": R_w,
         "config": {
-            "N": N,
-            "PROP_T": PROP_T,
-            "PROP_R": PROP_R,
-            "PROP_W": PROP_W,
-            "ESPARSIDADE": ESPARSIDADE,
-            "CUSTO_MIN": CUSTO_MIN,
-            "CUSTO_MAX": CUSTO_MAX,
-            "PREMIO_MIN": PREMIO_MIN,
-            "PREMIO_MAX": PREMIO_MAX,
-            "ALPHA": ALPHA,
-            "K_COBERTURA": K_COBERTURA,
-            "SEED": SEED
-        }
+            "N": N, "PROP_T": prop_t, "PROP_R": prop_r, "PROP_W": prop_w,
+            "ESPARSIDADE": esparsidade, "CUSTO_MIN": custo_min, "CUSTO_MAX": custo_max,
+            "PREMIO_MIN": premio_min, "PREMIO_MAX": premio_max, "ALPHA": alpha,
+            "K_COBERTURA": k_cobertura, "SEED": seed,
+            "densidade_real": densidade_real, "n_arestas": n_arestas,
+        },
     }
-
-    # Salva arquivo
-    salvar_json(instancia, ARQUIVO_SAIDA)
-
-    # Informações da instância
-    quantidade_arestas = sum(
-        1 for i in range(N)
-        for j in range(i + 1, N)
-        if G[i][j] > 0
-    )
-
-    quantidade_maxima = N * (N - 1) // 2
-    densidade_real = quantidade_arestas / quantidade_maxima
-
-    print("\n===== INSTÂNCIA GERADA =====")
-    print(f"Arquivo: {ARQUIVO_SAIDA}")
-    print(f"N: {N}")
-    print(f"|T|: {len(T)}")
-    print(f"|R|: {len(R)}")
-    print(f"|W|: {len(W)}")
-    print(f"Arestas: {quantidade_arestas}")
-    print(f"Densidade real: {densidade_real:.2%}")
-    print(f"Esparsidade real: {1 - densidade_real:.2%}")
-    print(f"D: {D}")
-    print(f"PRIZE: {PRIZE}")
-    print(f"Prêmio total de R: {sum(premios[i] for i in R)}")
-    print(f"Vértices opcionais usados no ciclo viável: {escolhidos}")
-
-    print("\nCobertura:")
-    for w in W:
-        print(f"R_{w}: {R_w[str(w)]}")
-
-    if sem_cobertura:
-        print("\nATENÇÃO: alguns W não possuem K cobridores:")
-        print(sem_cobertura)
-    else:
-        print("\nTodos os vértices W possuem pelo menos K cobridores.")
-
-    print("\nInstância salva com sucesso!")
+    if arquivo_saida is not None:
+        salvar_json(instancia, arquivo_saida)
+    if verbose:
+        print(f"N={N} | T={n_t} | R={n_r} | W={n_w} | seed={seed}")
+        print(f"Arestas={n_arestas} | densidade={densidade_real:.2%} | D={D} | PRIZE={PRIZE}")
+        raiz = ciclo.index(T[0])
+        rota = ciclo[raiz:] + ciclo[:raiz] + [T[0]]
+        print("Ciclo viável:", " -> ".join(map(str, rota)))
+        if arquivo_saida is not None:
+            print(f"Instância salva em {arquivo_saida}.")
+    return instancia
 
 
-# ============================================================
-# 10. EXECUÇÃO
-# ============================================================
+def gerar_lote(
+    familias: Mapping[str, Mapping[str, Any]], seeds: Iterable[int], pasta: str | Path,
+) -> list[Path]:
+    """Grava pasta/familia/seed_X.json para cada combinação e devolve os caminhos.
+
+    Cada família mapeia seu nome aos argumentos de gerar_instancia, exceto
+    seed e arquivo_saida, definidos pelo lote.
+    """
+    sementes = tuple(seeds)
+    destino = Path(pasta)
+    caminhos: list[Path] = []
+    for nome, parametros in familias.items():
+        if not nome or nome in {".", ".."} or "/" in nome or "\\" in nome:
+            raise ValueError(f"Nome de família inválido: {nome!r}.")
+        if {"seed", "arquivo_saida"} & parametros.keys():
+            raise ValueError("seed e arquivo_saida são definidos pelo lote.")
+        diretorio = destino / nome
+        diretorio.mkdir(parents=True, exist_ok=True)
+        for seed in sementes:
+            caminho = diretorio / f"seed_{seed}.json"
+            gerar_instancia(**parametros, seed=seed, arquivo_saida=caminho)
+            caminhos.append(caminho)
+    return caminhos
+
 
 if __name__ == "__main__":
-    gerar_instancia()
-
-    # N = 200
-    # PROP_T = 0.20
-    # PROP_R = 0.50
-    # PROP_W = 0.30
-    # ESPARSIDADE = 0.70
-    # CUSTO_MIN = 1
-    # CUSTO_MAX = 30
-    # PREMIO_MIN = 10
-    # PREMIO_MAX = 100
-    # ALPHA = 0.40
-    # K_COBERTURA = 2
-    # SEED = 1
-
-    # cont = 1
-    # for t in [0.20, 0.30, 0.50]:
-    #     for r in [0.20, 0.30, 0.50]:
-    #         for w in [0.20, 0.30, 0.50]:
-    #             if t == r or t == w or r == w:
-    #                 continue
-    #             PROP_T = t
-    #             PROP_R = r
-    #             PROP_W = w
-    #             ARQUIVO_SAIDA = f"instancias/Experimento4/instancia{cont}.json"
-    #             cont += 1
-    #             gerar_instancia()
-    
+    gerar_instancia(30, 0.20, 0.50, 0.30, 0.70,
+                    arquivo_saida="instancia_teste.json", verbose=True)
