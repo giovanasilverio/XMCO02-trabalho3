@@ -8,10 +8,10 @@ Abra o terminal na pasta `XMCO02-trabalho3`. Use Python 3.10 ou superior e insta
 
 ```bash
 python --version
-python -m pip install "pulp==3.3.0" pandas matplotlib
+python -m pip install "mip==2.0.2" pandas matplotlib
 ```
 
-O PuLP é usado pelo modelo inteiro com o solver CBC. O pandas e o matplotlib são usados para gerar o relatório experimental.
+O Python-MIP é usado pelo modelo inteiro com o solver CBC. O pandas e o matplotlib são usados para gerar o relatório experimental.
 
 ## 1. `gerador_instancia.py` — gerar uma instância
 
