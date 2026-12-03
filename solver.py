@@ -1,15 +1,13 @@
-"""Modelo inteiro do PRRCP com eliminação iterativa de subciclos no CBC."""
+"""Modelo inteiro do PRRCP com eliminação de subciclos via lazy constraints no MIP."""
 
 import json
-import re
 from collections import deque
 from math import isfinite
 from pathlib import Path
-from tempfile import TemporaryDirectory
 from time import perf_counter
 from typing import Literal, TypedDict, TypeVar, overload
 
-import pulp
+import mip
 
 
 class Solucao(TypedDict):
@@ -37,38 +35,13 @@ class Informacoes(TypedDict):
 Aresta = tuple[int, int]
 _Chave = TypeVar("_Chave")
 _TOL = 1e-6
-_COTA_CBC = re.compile(
-    r"^\s*Lower bound:\s*([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][-+]?\d+)?)",
-    re.MULTILINE | re.IGNORECASE,
-)
 
 
-def _resolver_rodada(
-    prob: pulp.LpProblem, prazo: float | None, msg: bool, capturar: bool,
-) -> tuple[bool, str]:
-    """Executa o CBC com o tempo restante e, se necessário, lê seu log."""
-    if not capturar:
-        prob.solve(pulp.PULP_CBC_CMD(msg=msg))
-        return True, ""
-    with TemporaryDirectory(prefix="prrcp_cbc_") as diretorio:
-        caminho = Path(diretorio) / "cbc.log"
-        restante = None if prazo is None else prazo - perf_counter()
-        if restante is not None and restante <= 0:
-            return False, ""
-        # logPath redireciona a saída completa do CBC também com msg=False.
-        # Com msg=True no chamador, mostramos o log capturado após a rodada.
-        prob.solve(pulp.PULP_CBC_CMD(msg=False, timeLimit=restante, logPath=str(caminho)))
-        log = caminho.read_text(encoding="utf-8", errors="replace")
-        if msg:
-            print(log, end="")
-        return True, log
-
-
-def _selecionar_binarias(variaveis: dict[_Chave, pulp.LpVariable]) -> list[_Chave] | None:
+def _selecionar_binarias(variaveis: dict[_Chave, mip.Var]) -> list[_Chave] | None:
     """Extrai as chaves selecionadas somente se todos os valores forem binários."""
     selecionadas = []
     for chave, variavel in variaveis.items():
-        valor = variavel.varValue
+        valor = variavel.x
         if valor is None or not isfinite(valor) or min(abs(valor), abs(valor - 1)) > _TOL:
             return None
         if valor > 0.5:
@@ -96,6 +69,65 @@ def _checar_incumbente(
     )
 
 
+class _GeradorSubciclos(mip.ConstrsGenerator):
+    """Adiciona lazy constraints (7), (8) e (9) quando surgem subciclos."""
+
+    def __init__(
+        self,
+        u: int,
+        T: list[int],
+        R: list[int],
+        W: list[int],
+        R_w: dict[int, set[int]],
+        E: list[Aresta],
+        x: dict[Aresta, mip.Var],
+        y: dict[int, mip.Var],
+    ) -> None:
+        super().__init__()
+        self.u = u
+        self.T = T
+        self.R = R
+        self.W = W
+        self.R_w = R_w
+        self.E = E
+        self.x = x
+        self.y = y
+        self.T_set = set(T)
+        self.R_set = set(R)
+        self.cortes_adicionados = 0
+
+    def generate_constrs(self, model: mip.Model, depth: int = 0, npass: int = 0) -> None:
+        arestas_ativas = _selecionar_binarias(self.x)
+        R_visitados = _selecionar_binarias(self.y)
+        if arestas_ativas is None or R_visitados is None:
+            return
+
+        visitados = self.T + R_visitados
+        comps = componentes_conexos(visitados, arestas_ativas)
+        if len(comps) <= 1:
+            return
+
+        for S in comps:
+            if self.u in S:
+                continue
+
+            delta_S = [e for e in self.E if (e[0] in S) != (e[1] in S)]
+            corte = mip.xsum(self.x[e] for e in delta_S)
+
+            if S & self.T_set:
+                # (7) O componente contém ao menos um vértice obrigatório.
+                model += corte >= 2
+                self.cortes_adicionados += 1
+            elif any(cobridores <= S for cobridores in self.R_w.values()):
+                # (8) A cobertura exige ao menos uma visita no componente.
+                model += corte >= 2
+                self.cortes_adicionados += 1
+            else:
+                # (9) O corte é obrigatório se algum vértice de S for visitado.
+                for v in S:
+                    model += corte >= 2 * self.y[v]
+                    self.cortes_adicionados += 1
+
 
 def carregar_instancia(caminho_arquivo: str | Path) -> dict:
     """Carrega um arquivo JSON no formato do PRRCP."""
@@ -104,7 +136,7 @@ def carregar_instancia(caminho_arquivo: str | Path) -> dict:
 
 
 def componentes_conexos(vertices: list[int], arestas_ativas: list[Aresta]) -> list[set[int]]:
-    """Encontra os componentes conexos usando BFS"""
+    """Encontra os componentes conexos usando BFS."""
     adj = {v: [] for v in vertices}
     for i, j in arestas_ativas:
         adj[i].append(j)
@@ -178,30 +210,28 @@ def resolver_prrcp(
     dados: dict, msg_solver: bool = False, tempo_limite: float | None = None,
     retornar_info: bool = False,
 ) -> Solucao | None | tuple[Solucao | None, Informacoes]:
-    """Resolve o PRRCP com um orçamento de parede comum às rodadas do CBC.
-
-    iteracoes_subciclo conta as chamadas ao CBC, incluindo a primeira.
-    O gap é medido como porcentagem do custo da melhor rota conectada.
-    Sem rota ou cota inferior disponível, gap_pct é None.
-    """
+    """Resolve o PRRCP via Branch-and-Cut com lazy constraints no MIP."""
     inicio = perf_counter()
     if tempo_limite is not None and (not isfinite(tempo_limite) or tempo_limite < 0):
         raise ValueError("tempo_limite deve ser finito e não negativo.")
-    prazo = None if tempo_limite is None else inicio + tempo_limite
-    rodadas = 0
+
     cota: float | None = None
     melhor: Solucao | None = None
+    gerador: _GeradorSubciclos | None = None
 
     def encerrar(status: Status) -> Solucao | None | tuple[Solucao | None, Informacoes]:
         """Calcula os indicadores da resolução e preserva o retorno antigo."""
         if not retornar_info:
             return melhor
         gap = None
-        if melhor is not None and cota is not None:
+        if melhor is not None and cota is not None and melhor["custo"] > 0:
             gap = 100 * max(0.0, melhor["custo"] - cota) / melhor["custo"]
         info: Informacoes = {
-            "status": status, "tempo": perf_counter() - inicio,
-            "iteracoes_subciclo": rodadas, "gap_pct": gap, "cota_inferior": cota,
+            "status": status,
+            "tempo": perf_counter() - inicio,
+            "iteracoes_subciclo": 0 if gerador is None else gerador.cortes_adicionados,
+            "gap_pct": gap,
+            "cota_inferior": cota,
         }
         return melhor, info
 
@@ -219,149 +249,110 @@ def resolver_prrcp(
     u = T[0]  # raiz em T
 
     # Arestas apenas entre vértices de V com custo > 0
-    E = []
-    custo = {}
+    E: list[Aresta] = []
+    custo: dict[Aresta, float | int] = {}
     for idx_i in range(len(V)):
         for idx_j in range(idx_i + 1, len(V)):
             i, j = V[idx_i], V[idx_j]
             if G[i][j] > 0:
-                E.append((i, j))
-                custo[(i, j)] = G[i][j]
+                aresta = (i, j)
+                E.append(aresta)
+                custo[aresta] = G[i][j]
 
     delta = {v: [] for v in V}
     for e in E:
         delta[e[0]].append(e)
         delta[e[1]].append(e)
 
-    prob = pulp.LpProblem("PRRCP", pulp.LpMinimize)
+    model = mip.Model(name="PRRCP", sense=mip.MINIMIZE, solver_name=mip.CBC)
+    model.verbose = 1 if msg_solver else 0
 
-    x = pulp.LpVariable.dicts("x", E, cat=pulp.LpBinary)
-    y = pulp.LpVariable.dicts("y", R, cat=pulp.LpBinary)
+    x = {e: model.add_var(name=f"x_{e[0]}_{e[1]}", var_type=mip.BINARY) for e in E}
+    y = {i: model.add_var(name=f"y_{i}", var_type=mip.BINARY) for i in R}
 
     # (1) Objetivo
-    prob += pulp.lpSum(custo[e] * x[e] for e in E)
+    model.objective = mip.minimize(mip.xsum(custo[e] * x[e] for e in E))
 
     # (2) Total de arestas = |T| + sum y_i
-    prob += pulp.lpSum(x[e] for e in E) == len(T) + pulp.lpSum(y[i] for i in R)
+    model += mip.xsum(x[e] for e in E) == len(T) + mip.xsum(y[i] for i in R)
 
     # (3) Prêmio mínimo
-    prob += pulp.lpSum(premios[i] * y[i] for i in R) >= PRIZE
+    model += mip.xsum(premios[i] * y[i] for i in R) >= PRIZE
 
     # (4) Cobertura de W
     for w in W:
-        prob += pulp.lpSum(y[i] for i in R_w[w]) >= 1
+        model += mip.xsum(y[i] for i in R_w[w]) >= 1
 
     # (5) Grau em T
     for i in T:
-        prob += pulp.lpSum(x[e] for e in delta[i]) == 2
+        model += mip.xsum(x[e] for e in delta[i]) == 2
 
     # (6) Grau em R
     for i in R:
-        prob += pulp.lpSum(x[e] for e in delta[i]) == 2 * y[i]
+        model += mip.xsum(x[e] for e in delta[i]) == 2 * y[i]
 
     # (10) Acoplamento x_e <= y_v
     R_set = set(R)
     for i, j in E:
         if i in R_set:
-            prob += x[(i, j)] <= y[i]
+            model += x[(i, j)] <= y[i]
         if j in R_set:
-            prob += x[(i, j)] <= y[j]
+            model += x[(i, j)] <= y[j]
 
-    # Cada modelo intermediário é uma relaxação do PRRCP, pois contém só
-    # parte das restrições de conectividade. A melhor cota dessas rodadas
-    # continua válida após adicionar novos cortes.
-    T_set = set(T)
-    while True:
-        executou, log = _resolver_rodada(
-            prob, prazo, msg_solver, capturar=retornar_info or prazo is not None,
-        )
-        if not executou:
-            return encerrar("limite_tempo")
-        rodadas += 1
+    gerador = _GeradorSubciclos(u, T, R, W, R_w, E, x, y)
+    model.lazy_constrs_generator = gerador
 
-        # O PuLP pode marcar um incumbente do CBC como LpStatusOptimal
-        # ao parar no tempo. sol_status diferencia isso de um ótimo provado.
-        parou_no_tempo = (
-            "stopped on time limit" in log.lower()
-            or "exiting on maximum time" in log.lower()
-        )
-        provou_otimo = (
-            prob.status == pulp.LpStatusOptimal
-            and prob.sol_status == pulp.LpSolutionOptimal
-            and not parou_no_tempo
-        )
-        if not parou_no_tempo and prob.status == pulp.LpStatusInfeasible:
-            return encerrar("inviavel")
+    if tempo_limite is None:
+        status_cbc = model.optimize()
+    else:
+        status_cbc = model.optimize(max_seconds=tempo_limite)
 
+    provou_otimo = status_cbc == mip.OptimizationStatus.OPTIMAL
+    inviavel = status_cbc == mip.OptimizationStatus.INFEASIBLE
+
+    if inviavel:
+        return encerrar("inviavel")
+
+    if provou_otimo and model.objective_value is not None and isfinite(model.objective_value):
+        cota = model.objective_value
+    elif model.objective_bound is not None and isfinite(model.objective_bound):
+        cota = model.objective_bound
+
+    tem_solucao = status_cbc in (
+        mip.OptimizationStatus.OPTIMAL,
+        mip.OptimizationStatus.FEASIBLE,
+    )
+    if not tem_solucao:
+        return encerrar("limite_tempo" if tempo_limite is not None else "inviavel")
+
+    arestas_ativas = _selecionar_binarias(x)
+    R_visitados = _selecionar_binarias(y)
+    if arestas_ativas is None or R_visitados is None:
         if provou_otimo:
-            # O objetivo inteiro pode ser zero na relaxação (por exemplo,
-            # se o objetivo do PuLP for uma expressão constante).
-            objetivo = pulp.value(prob.objective)
-            if objetivo is not None:
-                cota = objetivo if cota is None else max(cota, objetivo)
-        else:
-            for valor in _COTA_CBC.findall(log):
-                limite = float(valor)
-                if isfinite(limite):
-                    cota = limite if cota is None else max(cota, limite)
+            raise RuntimeError("O CBC declarou ótimo sem fornecer valores binários.")
+        return encerrar("limite_tempo")
 
-        pode_ler_incumbente = provou_otimo or (
-            (parou_no_tempo or prazo is not None)
-            and prob.sol_status in (pulp.LpSolutionIntegerFeasible, pulp.LpSolutionOptimal)
-        )
-        if not pode_ler_incumbente:
-            return encerrar("limite_tempo" if parou_no_tempo or prazo is not None else "inviavel")
+    visitados = T + R_visitados
+    premio = sum(premios[i] for i in R_visitados)
+    if not _checar_incumbente(visitados, arestas_ativas, premio, PRIZE, R_visitados, R_w):
+        if provou_otimo:
+            raise RuntimeError("O CBC declarou ótimo com um incumbente inválido.")
+        return encerrar("limite_tempo")
 
-        arestas_ativas = _selecionar_binarias(x)
-        R_visitados = _selecionar_binarias(y)
-        if arestas_ativas is None or R_visitados is None:
-            if provou_otimo:
-                raise RuntimeError("O CBC declarou ótimo sem fornecer valores binários.")
-            return encerrar("limite_tempo")
+    comps = componentes_conexos(visitados, arestas_ativas)
+    if len(comps) == 1:
+        melhor = {
+            "custo": float(sum(custo[e] for e in arestas_ativas)),
+            "premio": premio,
+            "R_visitados": sorted(R_visitados),
+            "rota": ordenar_ciclo(u, arestas_ativas),
+        }
+        if provou_otimo:
+            cota = melhor["custo"]
+            return encerrar("otimo")
+        return encerrar("limite_tempo")
 
-        visitados = T + R_visitados
-        premio = sum(premios[i] for i in R_visitados)
-        if not _checar_incumbente(visitados, arestas_ativas, premio, PRIZE, R_visitados, R_w):
-            if provou_otimo:
-                raise RuntimeError("O CBC declarou ótimo com um incumbente inválido.")
-            return encerrar("limite_tempo")
-
-        comps = componentes_conexos(visitados, arestas_ativas)
-        if len(comps) == 1:
-            melhor = {
-                "custo": float(sum(custo[e] for e in arestas_ativas)),
-                "premio": premio,
-                "R_visitados": sorted(R_visitados),
-                "rota": ordenar_ciclo(u, arestas_ativas),
-            }
-            if provou_otimo:
-                cota = melhor["custo"]
-                return encerrar("otimo")
-            return encerrar("limite_tempo")
-
-        # Um incumbente com subciclos jamais serve como solução final.
-        if not provou_otimo or (prazo is not None and perf_counter() >= prazo):
-            return encerrar("limite_tempo")
-
-        for S in comps:
-            if u in S:
-                continue
-            if prazo is not None and perf_counter() >= prazo:
-                return encerrar("limite_tempo")
-            delta_S = [
-                e for e in E if (e[0] in S) != (e[1] in S)
-            ]
-            corte = pulp.lpSum(x[e] for e in delta_S)
-            if S & T_set:
-                # (7) O componente contém ao menos um vértice obrigatório.
-                prob += corte >= 2
-            elif any(cobridores <= S for cobridores in R_w.values()):
-                # (8) A cobertura exige ao menos uma visita no componente.
-                prob += corte >= 2
-            else:
-                # (9) O corte é obrigatório se algum vértice de S for visitado.
-                for v in S:
-                    prob += corte >= 2 * y[v]
+    return encerrar("limite_tempo")
 
 
 def solver(instancia: str | Path) -> Solucao | None:
