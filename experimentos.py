@@ -11,7 +11,7 @@ from time import perf_counter
 from typing import Any, Callable, TypedDict
 
 from gerador_instancia import gerar_instancia
-from heuristica import grasp, heuristica_gulosa_local
+from heuristica import grasp
 from solver import resolver_prrcp
 from verificador import verificar_instancia, verificar_solucao
 
@@ -35,9 +35,8 @@ CONFIG = {
     "TEMPO_LIMITE_HEURISTICA": 60.0,
     "ITERACOES_GRASP": 50,
     "ALPHA_RCL": 0.3,
-    "METODOS_HEURISTICOS": ("gulosa_local", "grasp"),
     "PASTA_INSTANCIAS": Path("instancias"),
-    "PASTA_RESULTADOS": Path("resultados"),
+    "PASTA_RESULTADOS": Path("resultados_mip_grasp"),
 }
 
 FAMILIAS: list[Familia] = [
@@ -54,7 +53,7 @@ FAMILIAS: list[Familia] = [
 COLUNAS = (
     "familia", "N", "T", "R", "W", "esparsidade", "seed", "metodo", "status",
     "custo", "premio", "tempo_s", "gap_vs_exato_pct", "gap_solver_pct",
-    "viavel", "n_arestas", "densidade", "ref", "cota_inferior", "erro",
+    "viavel", "n_arestas", "densidade", "ref", "cota_inferior", "cortes_subciclo", "erro",
 )
 PARAMETROS = {
     "N": "N", "PROP_T": "prop_t", "PROP_R": "prop_r", "PROP_W": "prop_w",
@@ -76,7 +75,6 @@ class Opcoes:
     tempo_heuristica: float = CONFIG["TEMPO_LIMITE_HEURISTICA"]
     iteracoes_grasp: int = CONFIG["ITERACOES_GRASP"]
     alpha_rcl: float = CONFIG["ALPHA_RCL"]
-    metodos: tuple[str, ...] = CONFIG["METODOS_HEURISTICOS"]
 
 
 def _carregar_ou_gerar(familia: Familia, seed: int, pasta: Path) -> dict:
@@ -130,7 +128,6 @@ def _rodinas(dados: dict, seed: int, opcoes: Opcoes) -> dict[str, Rotina]:
         "exato": lambda: resolver_prrcp(
             dados, tempo_limite=opcoes.tempo_exato, retornar_info=True,
         ),
-        "gulosa_local": lambda: _adaptar_heuristica(heuristica_gulosa_local(dados, seed)),
         "grasp": lambda: _adaptar_heuristica(grasp(
             dados, iteracoes=opcoes.iteracoes_grasp, alpha_rcl=opcoes.alpha_rcl,
             seed=seed, tempo_limite=opcoes.tempo_heuristica,
@@ -149,6 +146,8 @@ def _executar(dados: dict, metodo: str, rotina: Rotina) -> Linha:
         linha: Linha = {"tempo_s": tempo, "status": info["status"], "viavel": veredito["viavel"]}
         if metodo == "exato":
             linha["cota_inferior"] = info["cota_inferior"]
+            # No solver Python-MIP, o campo conta cortes adicionados pelo callback.
+            linha["cortes_subciclo"] = info["iteracoes_subciclo"]
         if veredito["viavel"]:
             linha.update(custo=veredito["custo_recalculado"], premio=veredito["premio_recalculado"])
             if metodo == "exato":
@@ -178,6 +177,13 @@ def _marcar_gap(heuristica: Linha, exato: Linha) -> None:
     heuristica["gap_solver_pct"] = exato.get("gap_solver_pct")
     if custo_exato != 0:
         heuristica["gap_vs_exato_pct"] = 100 * (heuristica["custo"] - custo_exato) / custo_exato
+    # Uma rota viável não pode custar menos que o ótimo comprovado.
+    if heuristica["ref"] == "otimo" and heuristica["custo"] < custo_exato - 1e-6:
+        heuristica["erro"] = (
+            f"Inconsistência: custo {heuristica['custo']} abaixo do ótimo comprovado "
+            f"{custo_exato}."
+        )
+        print(f"AVISO: {heuristica['erro']}", flush=True)
 
 
 def _ler_historico(caminho: Path) -> dict[Chave, Linha]:
@@ -201,9 +207,7 @@ def rodar_experimentos(
     nomes = [familia["nome"] for familia in familias]
     if len(set(nomes)) != len(nomes):
         raise ValueError("Cada família precisa ter um nome único.")
-    metodos = ("exato", *dict.fromkeys(opcoes.metodos))
-    if any(m not in CONFIG["METODOS_HEURISTICOS"] for m in metodos[1:]):
-        raise ValueError("Os métodos heurísticos são gulosa_local e grasp.")
+    metodos = ("exato", "grasp")
     if any(not isfinite(t) or t < 0 for t in (opcoes.tempo_exato, opcoes.tempo_heuristica)):
         raise ValueError("Os limites de tempo devem ser finitos e não negativos.")
     if opcoes.iteracoes_grasp < 0 or not 0 <= opcoes.alpha_rcl <= 1:
@@ -326,28 +330,28 @@ def _gerar_figuras(dados: Any, pasta: Path) -> None:
         eixo.legend()
     salvar(figura, eixo, "tempo_vs_n.png", tempos.empty)
 
-    gaps = dados.loc[dados["metodo"].ne("exato") & dados["gap_vs_exato_pct"].notna()]
+    gaps = dados.loc[dados["metodo"].ne("exato") & dados["gap_otimo_pct"].notna()]
     figura, eixo = plt.subplots(figsize=(8, 4.3))
     if not gaps.empty:
         ordem = gaps.sort_values(["N", "familia"])["familia"].unique()
-        tabela = gaps.groupby(["familia", "metodo"])["gap_vs_exato_pct"].mean().unstack()
+        tabela = gaps.groupby(["familia", "metodo"])["gap_otimo_pct"].mean().unstack()
         tabela = tabela.reindex(ordem)
         tabela.rename(columns=rotulos).plot.bar(
             ax=eixo, color=[cores[m] for m in tabela.columns], rot=30,
         )
         eixo.legend(title="Método")
         eixo.axhline(0, color="#334155", linewidth=0.8)
-    eixo.set(xlabel="Família", ylabel="Diferença média (%)",
+    eixo.set(xlabel="Família", ylabel="Gap médio para o ótimo (%)",
              title="Gap das heurísticas por família")
     salvar(figura, eixo, "gap_medio_familia.png", gaps.empty)
 
     figura, eixo = plt.subplots(figsize=(6.5, 3.8))
     grupos = list(gaps.groupby("metodo", sort=False))
     if grupos:
-        eixo.boxplot([grupo["gap_vs_exato_pct"].tolist() for _, grupo in grupos])
+        eixo.boxplot([grupo["gap_otimo_pct"].tolist() for _, grupo in grupos])
         eixo.set_xticks(range(1, len(grupos) + 1), [rotulos[m] for m, _ in grupos])
         eixo.axhline(0, color="#334155", linewidth=0.8)
-    eixo.set(xlabel="Método", ylabel="Diferença relativa (%)",
+    eixo.set(xlabel="Método", ylabel="Gap para o ótimo (%)",
              title="Distribuição dos gaps das heurísticas")
     salvar(figura, eixo, "boxplot_gaps.png", not grupos)
 
@@ -391,6 +395,13 @@ def _gerar_analise(dados: Any) -> str:
         if sem_exato:
             casos = "caso" if sem_exato == 1 else "casos"
             frases.append(f"Em {sem_exato} {casos}, o método encontrou rota viável sem uma rota do exato.")
+    abaixo_otimo = int((dados["gap_otimo_pct"] < -1e-6).sum())
+    if abaixo_otimo:
+        casos = "caso" if abaixo_otimo == 1 else "casos"
+        frases.append(
+            f"ATENÇÃO: {abaixo_otimo} {casos} com custo abaixo do ótimo comprovado. "
+            "Revise o modelo, o verificador ou a heurística."
+        )
     erros = int(dados["status"].eq("erro").sum())
     if erros:
         tipo_erro = "erro" if erros == 1 else "erros"
@@ -414,18 +425,23 @@ def gerar_relatorio(pasta_resultados: str | Path = CONFIG["PASTA_RESULTADOS"]) -
     dados.loc[~dados["viavel_bool"], ["custo", "gap_vs_exato_pct"]] = float("nan")
     dados.loc[dados["status"].eq("erro"), "tempo_s"] = float("nan")
 
-    # O gap do resumo e das figuras é a diferença para a referência disponível
-    # do exato. O CSV bruto contém ref e distingue ótimo de incumbente.
+    # Separa gaps de otimalidade de comparações contra incumbentes.
+    dados["gap_otimo_pct"] = dados["gap_vs_exato_pct"].where(dados["ref"].eq("otimo"))
+    dados["dif_incumbente_pct"] = dados["gap_vs_exato_pct"].where(
+        dados["ref"].eq("melhor_conhecida")
+    )
     resumo = (
         dados.groupby(["familia", "metodo"], sort=False)
         .agg(
             N=("N", "first"),
             tempo_media=("tempo_s", "mean"), tempo_dp=("tempo_s", "std"),
             custo_media=("custo", "mean"), custo_dp=("custo", "std"),
-            gap_media=("gap_vs_exato_pct", "mean"), gap_dp=("gap_vs_exato_pct", "std"),
+            gap_media=("gap_otimo_pct", "mean"), gap_dp=("gap_otimo_pct", "std"),
+            dif_incumbente_media=("dif_incumbente_pct", "mean"),
             n_otimos=("otimo_confirmado", "sum"),
             n_viaveis=("viavel_bool", "sum"), n_execucoes=("metodo", "size"),
-            n_gaps=("gap_vs_exato_pct", "count"),
+            n_gaps=("gap_otimo_pct", "count"),
+            n_comparacoes_incumbente=("dif_incumbente_pct", "count"),
         )
         .reset_index()
     )
@@ -454,8 +470,6 @@ def _main() -> int:
     rodar.add_argument("--tempo-limite-heuristica", type=float, default=CONFIG["TEMPO_LIMITE_HEURISTICA"])
     rodar.add_argument("--iteracoes-grasp", type=int, default=CONFIG["ITERACOES_GRASP"])
     rodar.add_argument("--alpha-rcl", type=float, default=CONFIG["ALPHA_RCL"])
-    rodar.add_argument("--metodos", nargs="+", choices=CONFIG["METODOS_HEURISTICOS"],
-                       default=CONFIG["METODOS_HEURISTICOS"])
     args = parser.parse_args()
 
     try:
@@ -479,7 +493,6 @@ def _main() -> int:
             pasta_instancias=args.pasta_instancias, pasta_resultados=args.pasta_resultados,
             tempo_exato=args.tempo_limite_exato, tempo_heuristica=args.tempo_limite_heuristica,
             iteracoes_grasp=args.iteracoes_grasp, alpha_rcl=args.alpha_rcl,
-            metodos=tuple(args.metodos),
         )
         caminho = rodar_experimentos(familias, tuple(args.seeds), opcoes)
         print(f"Resultados em {caminho}")
