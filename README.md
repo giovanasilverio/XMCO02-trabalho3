@@ -21,7 +21,7 @@ python gerador_instancia.py
 
 O comando cria ou sobrescreve `instancia_teste.json` com 30 vértices, esparsidade de geração de 70% e semente 1. Se já tiver uma instância que deseja usar, passe o caminho dela aos scripts seguintes.
 
-Para criar uma instância de 12 vértices para testar a força bruta:
+Para criar uma instância pequena de 12 vértices, útil para testes rápidos do solver e da heurística:
 
 ```bash
 python -c "from gerador_instancia import gerar_instancia; gerar_instancia(12, 0.2, 0.5, 0.3, 0.7, seed=1, arquivo_saida='instancia_pequena.json')"
@@ -43,6 +43,12 @@ python -c "import json; from pathlib import Path; from solver import carregar_in
 
 O diagnóstico mostra se houve ótimo comprovado, limite de tempo ou inviabilidade. Se o solver terminar sem uma rota viável, o arquivo `solucao_exata.json` contém `null`.
 
+Para validar o modelo, rode os testes. Eles cobrem corte de subciclos, inviabilidade e três instâncias com ótimo calculado à mão (prêmio mínimo, cobertura de `W` e subciclo formado só por opcionais):
+
+```bash
+python teste_modelo.py
+```
+
 ## 3. `heuristica.py` — rodar a gulosa local ou o GRASP
 
 ```bash
@@ -62,20 +68,7 @@ python verificador.py --autoteste
 
 `--instancia` recebe o JSON do grafo e `--solucao` recebe o JSON produzido por um dos métodos para **a mesma instância**. Se o repositório já tiver `solucao.json`, use esse nome em `--solucao` após confirmar a qual instância ele pertence. O utilitário confere a rota, as arestas, o prêmio, a cobertura e o custo recalculado. O código de saída é `0` para solução viável e `1` para solução rejeitada ou ausente.
 
-## 5. `forca_bruta.py` — obter e conferir ótimos de instâncias pequenas
-
-Primeiro, gere `instancia_pequena.json` como na seção 1. Em seguida:
-
-```bash
-python forca_bruta.py --instancia instancia_pequena.json
-python forca_bruta.py --validar --n-instancias 50 --seed-inicial 0
-```
-
-O primeiro comando exibe a solução ótima da instância pequena em JSON. O segundo gera 50 instâncias pequenas, compara o custo ótimo da força bruta com o do solver inteiro e salva eventuais divergências em `divergencias/seed_X.json`. Para rodar um teste mais rápido, use `--n-instancias 5`.
-
-Prefira usar instâncias com até 14 vértices. O tempo cresce exponencialmente. O script rejeita `|R| > 14` ou `|T| + |R| > 18`.
-
-## 6. `experimentos.py` — executar a bateria e gerar o relatório
+## 5. `experimentos.py` — executar a bateria e gerar o relatório
 
 Para testar o fluxo com uma família, uma semente e uma pasta de resultados própria:
 
@@ -93,14 +86,16 @@ python experimentos.py relatorio
 
 A bateria usa cinco sementes por família, 600 segundos por execução do modelo inteiro e 60 segundos por execução do GRASP. Em `instancias/`, as famílias `20`, `30`, `50` e `100` usam proporções 20/50/30. Nas seis famílias de 200 vértices, o nome codifica as proporções na ordem `T_R_W`. Por exemplo, `200_20_30_50` significa 20% de obrigatórios, 30% de opcionais e 50% de vértices a cobrir.
 
-O script reutiliza arquivos em `instancias/<familia>/seed_<s>.json` e grava uma linha por execução em `resultados/resultados.csv`. Para retomar, repita o comando. Combinações de família, semente e método já registradas são puladas. Use outra pasta de resultados para repetir as mesmas combinações com novos limites ou parâmetros do GRASP. Se alterar os parâmetros de geração, use também outra pasta de instâncias ou outro nome de família.
+O script reutiliza arquivos em `instancias/<familia>/seed_<s>.json` e grava uma linha por execução em `resultados_mip_grasp/resultados.csv`. Para retomar, repita o comando. Combinações de família, semente e método já registradas são puladas. Use outra pasta de resultados para repetir as mesmas combinações com novos limites ou parâmetros do GRASP. Se alterar os parâmetros de geração, use também outra pasta de instâncias ou outro nome de família.
 
 | Saída padrão | Conteúdo |
 | --- | --- |
-| `resultados/resultados.csv` | Status, tempo, custo, prêmio, viabilidade, cota inferior, gaps e referência da comparação |
-| `resultados/resumo.csv` | Médias, desvios padrão e contagens por família e método |
-| `resultados/resumo.tex` | Tabela LaTeX para o artigo. Requer o pacote `booktabs` |
-| `resultados/figuras/` | Gráficos PNG de tempo por tamanho, gap médio por família e distribuição dos gaps |
-| `resultados/analise.txt` | Parágrafo com os principais resultados da bateria |
+| `resultados_mip_grasp/resultados.csv` | Status, tempo, custo, prêmio, viabilidade, cota inferior, gaps e referência da comparação |
+| `resultados_mip_grasp/resumo.csv` | Médias, desvios padrão e contagens por família e método |
+| `resultados_mip_grasp/resumo.tex` | Tabela LaTeX para o artigo. Requer o pacote `booktabs` |
+| `resultados_mip_grasp/figuras/` | Gráficos PNG de tempo por tamanho, gap médio por família e distribuição dos gaps |
+| `resultados_mip_grasp/analise.txt` | Parágrafo com os principais resultados da bateria |
 
 No CSV, `ref=otimo` indica comparação com o ótimo comprovado. `ref=melhor_conhecida` indica comparação com a solução viável que o exato encontrou dentro do prazo. Nesse segundo caso, um valor negativo indica que a heurística encontrou uma rota mais barata que a referência. Sem duas soluções viáveis para comparar, o gap fica em branco.
+
+Se uma heurística aparecer com `ref=otimo` e gap negativo, o resultado é inconsistente: nenhuma rota viável pode custar menos que o ótimo comprovado. A coluna `erro` recebe um aviso, e o relatório informa a contagem desses casos. Nesse caso, revise o modelo, o verificador ou a heurística.
