@@ -1,0 +1,25 @@
+% Requer \usepackage{booktabs}.
+\begin{table*}[t]
+\centering
+\caption{Desempenho por família e método. Média e desvio padrão amostral.}
+\label{tab:prrcp-resultados}
+\small
+\begin{tabular}{llrrrr}
+\toprule
+Família & Método & Tempo (s) & Custo & Gap (\%) & Ótimos \\
+\midrule
+200\_20\_30\_50 & Exato & 3.9118 & 124.00 & -- & 1 \\
+200\_20\_30\_50 & GRASP & 1.2043 & 243.00 & 95.97 & 0 \\
+200\_20\_50\_30 & Exato & 0.2500 & 143.00 & -- & 1 \\
+200\_20\_50\_30 & GRASP & 1.0509 & 296.00 & 106.99 & 0 \\
+200\_30\_20\_50 & Exato & 0.1440 & 176.00 & -- & 1 \\
+200\_30\_20\_50 & GRASP & 0.4353 & 305.00 & 73.30 & 0 \\
+200\_30\_50\_20 & Exato & 1.7408 & 169.00 & -- & 1 \\
+200\_30\_50\_20 & GRASP & 2.8350 & 340.00 & 101.18 & 0 \\
+200\_50\_20\_30 & Exato & 1.7757 & 219.00 & -- & 1 \\
+200\_50\_20\_30 & GRASP & 0.4712 & 421.00 & 92.24 & 0 \\
+200\_50\_30\_20 & Exato & 3.2614 & 211.00 & -- & 1 \\
+200\_50\_30\_20 & GRASP & 0.9759 & 368.00 & 74.41 & 0 \\
+\bottomrule
+\end{tabular}
+\end{table*}

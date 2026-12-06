@@ -1,1 +1,0 @@
-O exato comprovou o ótimo em 47 de 50 instâncias com execução registrada (N de 20 a 200). O maior tamanho com ótimo comprovado foi N=200. O limite de tempo foi atingido em 3 execuções do exato. O GRASP obteve 50 soluções viáveis em 50 execuções. O gap médio frente ao ótimo nesse método foi de 56,96% (n=47). Em 3 casos, o método encontrou rota viável sem uma rota do exato.

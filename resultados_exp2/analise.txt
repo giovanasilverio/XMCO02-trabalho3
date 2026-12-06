@@ -1,0 +1,1 @@
+O exato comprovou o ótimo em 10 de 10 instâncias com execução registrada (N=200). O maior tamanho com ótimo comprovado foi N=200. O limite de tempo foi atingido em 0 execuções do exato. O GRASP obteve 10 soluções viáveis em 10 execuções. O gap médio frente ao ótimo nesse método foi de 79,65% (n=10).

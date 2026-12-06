@@ -70,6 +70,81 @@ python verificador.py --autoteste
 
 ## 5. `experimentos.py` — executar a bateria e gerar o relatório
 
+### Rodar os quatro experimentos com as instâncias existentes
+
+Cada experimento executa o solver exato e o GRASP nos mesmos arquivos JSON. Os resultados usados no trabalho ficam nas pastas abaixo.
+
+| Experimento | Variação | Instâncias | Pasta de resultados |
+| --- | --- | ---: | --- |
+| 1 | Número de vértices, de 50 a 500 | 10 | `resultados_exp1/` |
+| 2 | Esparsidade, de 0% a 90%, com 200 vértices | 10 | `resultados_exp2/` |
+| 3 | `ALPHA` da instância, de 0,1 a 1,0, com 200 vértices | 10 | `resultados_exp3/` |
+| 4 | Proporções de `T`, `R` e `W`, com 200 vértices | 6 | `resultados_exp4/` |
+
+No **PowerShell**, na raiz do projeto, cole o bloco inteiro para executar os quatro experimentos. Para rodar apenas um, troque `(1, 2, 3, 4)` por uma tupla de um elemento, como `(4,)`.
+
+```powershell
+@'
+import json
+from pathlib import Path
+from shutil import copyfile
+from tempfile import TemporaryDirectory
+
+from experimentos import Opcoes, gerar_relatorio, rodar_experimentos
+
+for numero in (1, 2, 3, 4):
+    origem = Path(f"instancias/Experimento{numero}")
+    resultados = Path(f"resultados_exp{numero}")
+    quantidade = 6 if numero == 4 else 10
+    familias = []
+
+    with TemporaryDirectory() as temporario:
+        pasta_instancias = Path(temporario)
+        for i in range(1, quantidade + 1):
+            arquivo = origem / f"instancia{i}.json"
+            dados = json.loads(arquivo.read_text(encoding="utf-8"))
+            config = dados["config"]
+
+            if numero == 1:
+                nome = str(dados["N"])
+            elif numero == 2:
+                nome = f"esparsidade_{config['ESPARSIDADE']:.1f}"
+            elif numero == 3:
+                nome = f"alpha_{config['ALPHA']:.1f}"
+            else:
+                proporcoes = "_".join(
+                    f"{100 * config[campo]:.0f}"
+                    for campo in ("PROP_T", "PROP_R", "PROP_W")
+                )
+                nome = f"{dados['N']}_{proporcoes}"
+
+            pasta_familia = pasta_instancias / nome
+            pasta_familia.mkdir()
+            copyfile(arquivo, pasta_familia / "seed_1.json")
+            familias.append({**config, "nome": nome})
+
+        opcoes = Opcoes(
+            pasta_instancias=pasta_instancias,
+            pasta_resultados=resultados,
+        )
+        rodar_experimentos(familias, (1,), opcoes)
+
+    gerar_relatorio(resultados)
+'@ | python -
+```
+
+O bloco lê os JSONs já existentes em `instancias/Experimento1` a `instancias/Experimento4` e usa cópias temporárias no formato esperado pelo script. Os limites padrão são 600 segundos para o exato e 60 segundos para o GRASP por instância. O `ALPHA` do Experimento 3 vem do JSON. O parâmetro `alpha_rcl` do GRASP permanece no valor padrão.
+
+Se a execução for interrompida, repita o bloco para retomar as combinações pendentes. Para refazer todas as medições, escolha um novo nome para a pasta de resultados no bloco. Para recriar somente os gráficos e as tabelas a partir do CSV, informe a pasta desejada, como no exemplo abaixo.
+
+```bash
+python experimentos.py relatorio --pasta-resultados resultados_exp4
+```
+
+Nos Experimentos 2, 3 e 4, o gráfico de tempo por tamanho tem um ponto por método porque `N=200` em todos os casos. Use as colunas `familia` e `tempo_s` do CSV para comparar os tempos entre configurações.
+
+### Bateria padrão de 50 instâncias
+
 Para testar o fluxo com uma família, uma semente e uma pasta de resultados própria:
 
 ```bash
@@ -88,13 +163,17 @@ A bateria usa cinco sementes por família, 600 segundos por execução do modelo
 
 O script reutiliza arquivos em `instancias/<familia>/seed_<s>.json` e grava uma linha por execução em `resultados_mip_grasp/resultados.csv`. Para retomar, repita o comando. Combinações de família, semente e método já registradas são puladas. Use outra pasta de resultados para repetir as mesmas combinações com novos limites ou parâmetros do GRASP. Se alterar os parâmetros de geração, use também outra pasta de instâncias ou outro nome de família.
 
-| Saída padrão | Conteúdo |
+### Arquivos de resultados
+
+Cada pasta de resultados contém os arquivos abaixo.
+
+| Arquivo | Conteúdo |
 | --- | --- |
-| `resultados_mip_grasp/resultados.csv` | Status, tempo, custo, prêmio, viabilidade, cota inferior, gaps e referência da comparação |
-| `resultados_mip_grasp/resumo.csv` | Médias, desvios padrão e contagens por família e método |
-| `resultados_mip_grasp/resumo.tex` | Tabela LaTeX para o artigo. Requer o pacote `booktabs` |
-| `resultados_mip_grasp/figuras/` | Gráficos PNG de tempo por tamanho, gap médio por família e distribuição dos gaps |
-| `resultados_mip_grasp/analise.txt` | Parágrafo com os principais resultados da bateria |
+| `resultados.csv` | Status, tempo, custo, prêmio, viabilidade, cota inferior, gaps e referência da comparação |
+| `resumo.csv` | Médias, desvios padrão e contagens por família e método |
+| `resumo.tex` | Tabela LaTeX para o artigo. Requer o pacote `booktabs` |
+| `figuras/` | Gráficos PNG de tempo por tamanho, gap médio por família e distribuição dos gaps |
+| `analise.txt` | Parágrafo com os principais resultados da bateria |
 
 No CSV, `ref=otimo` indica comparação com o ótimo comprovado. `ref=melhor_conhecida` indica comparação com a solução viável que o exato encontrou dentro do prazo. Nesse segundo caso, um valor negativo indica que a heurística encontrou uma rota mais barata que a referência. Sem duas soluções viáveis para comparar, o gap fica em branco.
 
