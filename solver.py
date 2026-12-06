@@ -97,14 +97,8 @@ class _GeradorSubciclos(mip.ConstrsGenerator):
         self.cortes_adicionados = 0
 
     def generate_constrs(self, model: mip.Model, depth: int = 0, npass: int = 0) -> None:
-        # O callback recebe o modelo da solução candidata. As variáveis
-        # originais precisam ser traduzidas para ler os valores desse modelo.
-        x = {e: model.var_by_name(var.name) for e, var in self.x.items()}
-        y = {v: model.var_by_name(var.name) for v, var in self.y.items()}
-        if any(var is None for var in x.values()) or any(var is None for var in y.values()):
-            return
-        arestas_ativas = _selecionar_binarias(x)
-        R_visitados = _selecionar_binarias(y)
+        arestas_ativas = _selecionar_binarias(self.x)
+        R_visitados = _selecionar_binarias(self.y)
         if arestas_ativas is None or R_visitados is None:
             return
 
@@ -118,20 +112,20 @@ class _GeradorSubciclos(mip.ConstrsGenerator):
                 continue
 
             delta_S = [e for e in self.E if (e[0] in S) != (e[1] in S)]
-            corte = mip.xsum(x[e] for e in delta_S)
+            corte = mip.xsum(self.x[e] for e in delta_S)
 
             if S & self.T_set:
                 # (7) O componente contém ao menos um vértice obrigatório.
-                model.add_lazy_constr(corte >= 2)
+                model += corte >= 2
                 self.cortes_adicionados += 1
             elif any(cobridores <= S for cobridores in self.R_w.values()):
                 # (8) A cobertura exige ao menos uma visita no componente.
-                model.add_lazy_constr(corte >= 2)
+                model += corte >= 2
                 self.cortes_adicionados += 1
             else:
                 # (9) O corte é obrigatório se algum vértice de S for visitado.
                 for v in S:
-                    model.add_lazy_constr(corte >= 2 * y[v])
+                    model += corte >= 2 * self.y[v]
                     self.cortes_adicionados += 1
 
 
