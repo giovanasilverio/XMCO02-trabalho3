@@ -1,4 +1,10 @@
-"""Modelo inteiro do PRRCP com eliminação de subciclos via lazy constraints no MIP."""
+"""Modelo inteiro do PRRCP com eliminação de subciclos por cortes adicionados em laço.
+
+A estratégia padrão resolve o modelo com o CBC, procura subciclos na solução inteira,
+adiciona os cortes violados como restrições comuns e resolve de novo, até a solução ser
+um único ciclo. A estratégia "callback" (lazy constraints via ConstrsGenerator) fica
+disponível para comparação, mas deu "ótimos" inválidos nos experimentos.
+"""
 
 import json
 from collections import deque
@@ -20,6 +26,7 @@ class Solucao(TypedDict):
 
 
 Status = Literal["otimo", "limite_tempo", "inviavel"]
+Estrategia = Literal["iterativo", "callback"]
 
 
 class Informacoes(TypedDict):
@@ -192,38 +199,71 @@ def ordenar_ciclo(raiz: int, arestas_ativas: list[Aresta]) -> list[int]:
     return rota
 
 
+def _adicionar_cortes_subciclo(
+    model: mip.Model, comps: list[set[int]], u: int, T_set: set[int],
+    R_w: dict[int, set[int]], E: list[Aresta], x: dict[Aresta, mip.Var],
+    y: dict[int, mip.Var],
+) -> int:
+    """Adiciona como restrições comuns os cortes (7), (8) e (9) violados pelos componentes."""
+    adicionados = 0
+    for S in comps:
+        if u in S:
+            continue
+        corte = mip.xsum(x[e] for e in E if (e[0] in S) != (e[1] in S))
+        if S & T_set or any(cobridores <= S for cobridores in R_w.values()):
+            # (7) e (8): o ciclo precisa entrar e sair de S.
+            model += corte >= 2
+            adicionados += 1
+        else:
+            # (9): o corte vale se algum vértice de S for visitado.
+            for v in S:
+                model += corte >= 2 * y[v]
+                adicionados += 1
+    return adicionados
+
+
 @overload
 def resolver_prrcp(
     dados: dict, msg_solver: bool = False, tempo_limite: float | None = None,
-    retornar_info: Literal[False] = False,
+    retornar_info: Literal[False] = False, *, estrategia: Estrategia = "iterativo",
 ) -> Solucao | None: ...
 
 
 @overload
 def resolver_prrcp(
     dados: dict, msg_solver: bool, tempo_limite: float | None, retornar_info: bool,
+    *, estrategia: Estrategia = "iterativo",
 ) -> Solucao | None | tuple[Solucao | None, Informacoes]: ...
 
 
 @overload
 def resolver_prrcp(
     dados: dict, msg_solver: bool = False, tempo_limite: float | None = None,
-    *, retornar_info: Literal[True],
+    *, retornar_info: Literal[True], estrategia: Estrategia = "iterativo",
 ) -> tuple[Solucao | None, Informacoes]: ...
 
 
 def resolver_prrcp(
     dados: dict, msg_solver: bool = False, tempo_limite: float | None = None,
-    retornar_info: bool = False,
+    retornar_info: bool = False, *, estrategia: Estrategia = "iterativo",
 ) -> Solucao | None | tuple[Solucao | None, Informacoes]:
-    """Resolve o PRRCP via Branch-and-Cut com lazy constraints no MIP."""
+    """Resolve o PRRCP com o CBC e eliminação de subciclos por cortes.
+
+    Com estrategia="iterativo", cada rodada resolve o modelo atual até o fim, procura
+    subciclos na solução inteira e adiciona os cortes violados. Os cortes são válidos
+    para o PRRCP, então o valor ótimo de cada rodada é uma cota inferior do problema.
+    O ótimo só é declarado quando a solução de uma rodada é um único ciclo.
+    """
     inicio = perf_counter()
     if tempo_limite is not None and (not isfinite(tempo_limite) or tempo_limite < 0):
         raise ValueError("tempo_limite deve ser finito e não negativo.")
+    if estrategia not in ("iterativo", "callback"):
+        raise ValueError("estrategia deve ser 'iterativo' ou 'callback'.")
 
     cota: float | None = None
     melhor: Solucao | None = None
     gerador: _GeradorSubciclos | None = None
+    cortes = 0
 
     def encerrar(status: Status) -> Solucao | None | tuple[Solucao | None, Informacoes]:
         """Calcula os indicadores da resolução e preserva o retorno antigo."""
@@ -232,10 +272,11 @@ def resolver_prrcp(
         gap = None
         if melhor is not None and cota is not None and melhor["custo"] > 0:
             gap = 100 * max(0.0, melhor["custo"] - cota) / melhor["custo"]
+        total = cortes + (0 if gerador is None else gerador.cortes_adicionados)
         info: Informacoes = {
             "status": status,
             "tempo": perf_counter() - inicio,
-            "iteracoes_subciclo": 0 if gerador is None else gerador.cortes_adicionados,
+            "iteracoes_subciclo": total,
             "gap_pct": gap,
             "cota_inferior": cota,
         }
@@ -253,6 +294,7 @@ def resolver_prrcp(
     R_w = {w: set(dados["R_w"][str(w)]) for w in W}
 
     u = T[0]  # raiz em T
+    T_set = set(T)
 
     # Arestas apenas entre vértices de V com custo > 0
     E: list[Aresta] = []
@@ -305,60 +347,75 @@ def resolver_prrcp(
         if j in R_set:
             model += x[(i, j)] <= y[j]
 
-    gerador = _GeradorSubciclos(u, T, R, W, R_w, E, x, y)
-    model.lazy_constrs_generator = gerador
+    if estrategia == "callback":
+        gerador = _GeradorSubciclos(u, T, R, W, R_w, E, x, y)
+        model.lazy_constrs_generator = gerador
 
-    if tempo_limite is None:
-        status_cbc = model.optimize()
-    else:
-        status_cbc = model.optimize(max_seconds=tempo_limite)
+    def resolver_modelo() -> mip.OptimizationStatus:
+        """Chama o CBC com o tempo que resta do orçamento."""
+        if tempo_limite is None:
+            return model.optimize()
+        restante = tempo_limite - (perf_counter() - inicio)
+        return model.optimize(max_seconds=max(restante, 1e-3))
 
-    provou_otimo = status_cbc == mip.OptimizationStatus.OPTIMAL
-    inviavel = status_cbc == mip.OptimizationStatus.INFEASIBLE
+    def atualizar_cota(status_cbc: mip.OptimizationStatus) -> None:
+        """Guarda a melhor cota inferior válida. Cada rodada relaxa o PRRCP."""
+        nonlocal cota
+        if status_cbc == mip.OptimizationStatus.OPTIMAL:
+            valor = model.objective_value
+        else:
+            valor = model.objective_bound
+        if valor is not None and isfinite(valor):
+            cota = valor if cota is None else max(cota, valor)
 
-    if inviavel:
-        return encerrar("inviavel")
+    while True:
+        if tempo_limite is not None and perf_counter() - inicio >= tempo_limite:
+            return encerrar("limite_tempo")
+        status_cbc = resolver_modelo()
+        if status_cbc == mip.OptimizationStatus.INFEASIBLE:
+            return encerrar("inviavel")
+        provou_otimo = status_cbc == mip.OptimizationStatus.OPTIMAL
+        atualizar_cota(status_cbc)
 
-    if provou_otimo and model.objective_value is not None and isfinite(model.objective_value):
-        cota = model.objective_value
-    elif model.objective_bound is not None and isfinite(model.objective_bound):
-        cota = model.objective_bound
+        if status_cbc == mip.OptimizationStatus.NO_SOLUTION_FOUND:
+            return encerrar("limite_tempo")
+        if status_cbc not in (mip.OptimizationStatus.OPTIMAL, mip.OptimizationStatus.FEASIBLE):
+            raise RuntimeError(f"Status inesperado do CBC: {status_cbc}.")
 
-    tem_solucao = status_cbc in (
-        mip.OptimizationStatus.OPTIMAL,
-        mip.OptimizationStatus.FEASIBLE,
-    )
-    if not tem_solucao:
-        return encerrar("limite_tempo" if tempo_limite is not None else "inviavel")
+        arestas_ativas = _selecionar_binarias(x)
+        R_visitados = _selecionar_binarias(y)
+        if arestas_ativas is None or R_visitados is None:
+            if provou_otimo:
+                raise RuntimeError("O CBC declarou ótimo sem fornecer valores binários.")
+            return encerrar("limite_tempo")
 
-    arestas_ativas = _selecionar_binarias(x)
-    R_visitados = _selecionar_binarias(y)
-    if arestas_ativas is None or R_visitados is None:
-        if provou_otimo:
-            raise RuntimeError("O CBC declarou ótimo sem fornecer valores binários.")
-        return encerrar("limite_tempo")
+        visitados = T + R_visitados
+        premio = sum(premios[i] for i in R_visitados)
+        if not _checar_incumbente(visitados, arestas_ativas, premio, PRIZE, R_visitados, R_w):
+            if provou_otimo:
+                raise RuntimeError("O CBC declarou ótimo com um incumbente inválido.")
+            return encerrar("limite_tempo")
 
-    visitados = T + R_visitados
-    premio = sum(premios[i] for i in R_visitados)
-    if not _checar_incumbente(visitados, arestas_ativas, premio, PRIZE, R_visitados, R_w):
-        if provou_otimo:
-            raise RuntimeError("O CBC declarou ótimo com um incumbente inválido.")
-        return encerrar("limite_tempo")
+        comps = componentes_conexos(visitados, arestas_ativas)
+        if len(comps) == 1:
+            melhor = {
+                "custo": float(sum(custo[e] for e in arestas_ativas)),
+                "premio": premio,
+                "R_visitados": sorted(R_visitados),
+                "rota": ordenar_ciclo(u, arestas_ativas),
+            }
+            if provou_otimo:
+                cota = melhor["custo"]
+                return encerrar("otimo")
+            return encerrar("limite_tempo")
 
-    comps = componentes_conexos(visitados, arestas_ativas)
-    if len(comps) == 1:
-        melhor = {
-            "custo": float(sum(custo[e] for e in arestas_ativas)),
-            "premio": premio,
-            "R_visitados": sorted(R_visitados),
-            "rota": ordenar_ciclo(u, arestas_ativas),
-        }
-        if provou_otimo:
-            cota = melhor["custo"]
-            return encerrar("otimo")
-        return encerrar("limite_tempo")
-
-    return encerrar("limite_tempo")
+        # A solução tem subciclos. Com o callback, o CBC já recebeu os cortes.
+        if estrategia == "callback" or not provou_otimo:
+            return encerrar("limite_tempo")
+        novos = _adicionar_cortes_subciclo(model, comps, u, T_set, R_w, E, x, y)
+        if novos == 0:
+            raise RuntimeError("Subciclo detectado, mas nenhum corte foi gerado.")
+        cortes += novos
 
 
 def solver(instancia: str | Path) -> Solucao | None:
