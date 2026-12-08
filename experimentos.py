@@ -320,13 +320,38 @@ def _gerar_figuras(dados: Any, pasta: Path) -> None:
 
     tempos = dados.loc[dados["status"].ne("erro") & dados["tempo_s"].gt(0)]
     figura, eixo = plt.subplots(figsize=(6.5, 3.8))
-    for metodo, grupo in tempos.groupby("metodo", sort=False):
-        media = grupo.groupby("N")["tempo_s"].mean()
-        eixo.plot(media.index, media.values, "o-", label=rotulos[metodo], color=cores[metodo])
-    eixo.set(xlabel="Número de vértices (N)", ylabel="Tempo médio (s)",
-             title="Tempo por tamanho da instância", yscale="log")
-    if not tempos.empty:
+    familias = tempos["familia"].astype(str)
+    if not tempos.empty and familias.str.startswith("esparsidade_").all():
+        eixo_x = tempos.groupby(["esparsidade", "metodo"], sort=True)["tempo_s"].mean().unstack()
+        xlabel, titulo = "Esparsidade", "Tempo por esparsidade"
+        eixo_x.plot(ax=eixo, marker="o", color=[cores[m] for m in eixo_x.columns])
+        handles, _ = eixo.get_legend_handles_labels()
+        eixo.legend(handles, [rotulos[m] for m in eixo_x.columns])
+        eixo.set_xticks(sorted(tempos["esparsidade"].unique()))
+    elif not tempos.empty and familias.str.startswith("alpha_").all():
+        tempos = tempos.assign(alpha=familias.str.removeprefix("alpha_").astype(float))
+        eixo_x = tempos.groupby(["alpha", "metodo"], sort=True)["tempo_s"].mean().unstack()
+        xlabel, titulo = "Alpha", "Tempo por alpha"
+        eixo_x.plot(ax=eixo, marker="o", color=[cores[m] for m in eixo_x.columns])
+        handles, _ = eixo.get_legend_handles_labels()
+        eixo.legend(handles, [rotulos[m] for m in eixo_x.columns])
+        eixo.set_xticks(sorted(tempos["alpha"].unique()))
+    elif not tempos.empty and tempos["N"].nunique() > 1:
+        eixo_x = tempos.groupby(["N", "metodo"], sort=True)["tempo_s"].mean().unstack()
+        xlabel, titulo = "N", "Tempo por tamanho da instancia"
+        eixo_x.plot(ax=eixo, marker="o", color=[cores[m] for m in eixo_x.columns])
         eixo.set_xticks(sorted(tempos["N"].unique()))
+    elif not tempos.empty:
+        eixo_x = tempos.groupby(["familia", "metodo"], sort=False)["tempo_s"].mean().unstack()
+        xlabel, titulo = "Familia", "Tempo por familia"
+        eixo_x.plot(ax=eixo, marker="o", color=[cores[m] for m in eixo_x.columns])
+        handles, _ = eixo.get_legend_handles_labels()
+        eixo.legend(handles, [rotulos[m] for m in eixo_x.columns])
+        eixo.tick_params(axis="x", rotation=30)
+    else:
+        xlabel, titulo = "N", "Tempo por tamanho da instancia"
+    eixo.set(xlabel=xlabel, ylabel="Tempo medio (s)", title=titulo, yscale="log")
+    if not tempos.empty:
         eixo.legend()
     salvar(figura, eixo, "tempo_vs_n.png", tempos.empty)
 
